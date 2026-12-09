@@ -4,23 +4,40 @@ Per SDD §3.3 and SRS FR-2.
 Enforces strict JSON schema parsing, hot prompt file reloading, and retry logic.
 """
 
+from collections.abc import Callable
 import json
 import logging
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any
 from pydantic import BaseModel, Field
-from openai import OpenAI, OpenAIError
+from openai import OpenAIError
 
 from adapters.base import RawProduct
 from llm.base import HighlightSelectionResult, LLMProvider, PromptLoader, SelectionResult
+from llm.openai_chat import (
+    DEFAULT_FAST_MODEL,
+    DEFAULT_MODEL,
+    LOWEST_EFFORTS,
+    OPENAI_TIMEOUT_SECONDS,
+    REPLACEMENT_MODEL,
+    ChatCaller,
+    ChatReply,
+    KeyRejected,
+    LLMUnavailable,
+    ModelGone,
+    QuotaExhausted,
+    retirement_date,
+)
 
 logger = logging.getLogger(__name__)
 
-# The SDK waits up to 10 minutes for an answer, and retries. The admin bot asks the model
-# for a product's Russian title while the admin waits for a reply, so a hung request
-# must give up in time.
-OPENAI_TIMEOUT_SECONDS = 60.0
+__all__ = ["FilePromptLoader", "OpenAIProvider", "OPENAI_TIMEOUT_SECONDS"]
+
+# The same trouble is reported to the admins at most this often.
+ALERT_REPEAT_SECONDS = 6 * 3600
 
 
 class FilePromptLoader:
@@ -54,20 +71,150 @@ class _SelectionResponseSchema(BaseModel):
 
 
 class OpenAIProvider:
-    """Production OpenAI provider with JSON mode, retries, and fallback handling."""
+    """Production OpenAI provider with JSON mode, retries, and fallback handling.
+
+    `model` picks the products; `fast_model` translates titles and colours and
+    sorts stories into Highlights, where an admin may be waiting for the answer.
+    Each falls back to the other, then to OpenAI's named replacement model, when
+    OpenAI no longer serves it. `alert` receives a Russian message for the admins
+    when GPT cannot work (model gone, no credit, key rejected), at most once per
+    kind of trouble every ALERT_REPEAT_SECONDS.
+    """
 
     def __init__(
         self,
         api_key: str,
-        model: str = "gpt-4.1",
+        model: str = DEFAULT_MODEL,
         temperature: float = 0.7,
         max_retries: int = 1,
+        fast_model: str | None = None,
+        reasoning_effort: str = "low",
+        alert: Callable[[str], None] | None = None,
+        client_factory: Callable[..., Any] | None = None,
+        fallback: bool = True,
     ) -> None:
         self.api_key = api_key
-        self.model = model
+        self.model = (model or "").strip() or DEFAULT_MODEL
+        self.fast_model = (fast_model or "").strip() or DEFAULT_FAST_MODEL
         self.temperature = temperature
         self.max_retries = max_retries
+        self.reasoning_effort = (reasoning_effort or "").strip() or "low"
+        self.alert = alert
+        # False only to judge one model on its own (the comparison tool).
+        self.fallback = fallback
+        # The last selection's answer or error, for diagnostics.
+        self.last_selection_reply: ChatReply | None = None
+        self.last_selection_error: Exception | None = None
         self._is_mock = not api_key or "mock" in api_key.lower()
+        self._alerted_at: dict[str, float] = {}
+        self._alert_lock = threading.Lock()
+        self._chat = ChatCaller(
+            api_key,
+            timeout_seconds=OPENAI_TIMEOUT_SECONDS,
+            client_factory=client_factory,
+            on_model_gone=self._on_model_gone,
+        )
+        if not self._is_mock:
+            for name in _unique([self.model, self.fast_model]):
+                shutdown = retirement_date(name)
+                if shutdown:
+                    logger.warning(
+                        "OpenAI model %s is shut down by OpenAI on %s. Set OPENAI_MODEL=%s and "
+                        "OPENAI_FAST_MODEL=%s in .env; until then the bot switches over by itself "
+                        "once the model stops answering.",
+                        name,
+                        shutdown,
+                        DEFAULT_MODEL,
+                        DEFAULT_FAST_MODEL,
+                    )
+
+    @property
+    def selection_models(self) -> list[str]:
+        """Models that pick products, the first one preferred."""
+        if not self.fallback:
+            return [self.model]
+        return _unique([self.model, self.fast_model, REPLACEMENT_MODEL])
+
+    @property
+    def fast_models(self) -> list[str]:
+        """Models for short tasks (translations, Highlights), the first one preferred."""
+        if not self.fallback:
+            return [self.fast_model]
+        return _unique([self.fast_model, self.model, REPLACEMENT_MODEL])
+
+    def _fast_reply(
+        self,
+        system_instruction: str,
+        user_content: str,
+        *,
+        temperature: float,
+        max_output_tokens: int | None = None,
+        json_mode: bool = False,
+    ) -> ChatReply:
+        return self._chat.complete(
+            self.fast_models,
+            [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            efforts=LOWEST_EFFORTS,
+            json_mode=json_mode,
+        )
+
+    # --- admin alerts -----------------------------------------------------------
+
+    def _send_alert(self, key: str, text: str) -> None:
+        if self.alert is None:
+            return
+        now = time.monotonic()
+        with self._alert_lock:
+            last = self._alerted_at.get(key)
+            if last is not None and now - last < ALERT_REPEAT_SECONDS:
+                return
+            self._alerted_at[key] = now
+        try:
+            self.alert(text)
+        except Exception:
+            logger.exception("Could not send the GPT alert to the admins")
+
+    def _on_model_gone(self, model: str, detail: str, next_model: str | None) -> None:
+        if next_model:
+            text = (
+                f"⚠️ OpenAI больше не отвечает моделью {model}: {detail}\n\n"
+                f"Бот сам перешёл на {next_model} и работает дальше. Чтобы закрепить это, "
+                f"поменяйте на сервере в .env OPENAI_MODEL={DEFAULT_MODEL} и "
+                f"OPENAI_FAST_MODEL={DEFAULT_FAST_MODEL} и перезапустите бота."
+            )
+        else:
+            text = (
+                f"🚨 OpenAI не отвечает ни одной из моделей бота (последняя: {model}): {detail}\n\n"
+                "GPT не работает: товары публикуются без отбора, названия остаются на языке магазина. "
+                f"Проверьте OPENAI_MODEL и OPENAI_FAST_MODEL в .env на сервере."
+            )
+        self._send_alert(f"model_gone:{model}", text)
+
+    def _report_unavailable(self, exc: LLMUnavailable) -> None:
+        """Tell the admins why GPT cannot work. A gone model was reported when it went."""
+        if isinstance(exc, ModelGone):
+            return
+        detail = str(exc)[:400]
+        if isinstance(exc, QuotaExhausted):
+            text = (
+                f"🚨 На счёте OpenAI закончились деньги: {detail}\n\n"
+                "Пока баланс не пополнен (platform.openai.com → Settings → Billing), "
+                "товары публикуются без отбора GPT, а названия остаются на языке магазина."
+            )
+        elif isinstance(exc, KeyRejected):
+            text = (
+                f"🚨 OpenAI отклоняет ключ API: {detail}\n\n"
+                "Проверьте OPENAI_API_KEY в .env на сервере. Пока ключ не работает, товары "
+                "публикуются без отбора GPT, а названия остаются на языке магазина."
+            )
+        else:
+            text = f"🚨 GPT недоступен: {detail}"
+        self._send_alert(exc.kind, text)
 
     def select_products(
         self,
@@ -82,8 +229,6 @@ class OpenAIProvider:
         if self._is_mock:
             logger.info("OpenAIProvider running in mock mode: selecting up to %d items.", max_items)
             return self._mock_selection(candidates, max_items)
-
-        client = OpenAI(api_key=self.api_key, timeout=OPENAI_TIMEOUT_SECONDS)
 
         # Prepare candidate payload for the LLM
         candidate_payload = [
@@ -114,34 +259,51 @@ class OpenAIProvider:
 
         attempts = 0
         last_error: Exception | None = None
+        self.last_selection_reply = None
+        self.last_selection_error = None
+        messages = [
+            {"role": "system", "content": system_instruction},
+            {
+                "role": "user",
+                "content": f"Here are the candidate products:\n{json.dumps(candidate_payload, indent=2)}",
+            },
+        ]
 
         while attempts <= self.max_retries:
             attempts += 1
             try:
                 logger.info(
-                    "Calling OpenAI (model=%s, attempt=%d/%d) with %d candidates",
-                    self.model,
+                    "Calling OpenAI (models=%s, attempt=%d/%d) with %d candidates",
+                    ", ".join(self.selection_models),
                     attempts,
                     self.max_retries + 1,
                     len(candidate_payload),
                 )
-                response = client.chat.completions.create(
-                    model=self.model,
+                reply = self._chat.complete(
+                    self.selection_models,
+                    messages,
                     temperature=self.temperature,
-                    response_format={"type": "json_object"},
-                    messages=[
-                        {"role": "system", "content": system_instruction},
-                        {
-                            "role": "user",
-                            "content": f"Here are the candidate products:\n{json.dumps(candidate_payload, indent=2)}",
-                        },
-                    ],
+                    efforts=(self.reasoning_effort,),
+                    json_mode=True,
                 )
 
-                content = response.choices[0].message.content or "{}"
-                parsed = self._parse_json_response(content, candidates)
-                logger.info("OpenAI selection succeeded: %d items chosen", len(parsed))
+                self.last_selection_reply = reply
+                parsed = self._parse_json_response(reply.text or "{}", candidates)
+                logger.info(
+                    "OpenAI selection succeeded on %s in %.1fs: %d items chosen (%s)",
+                    reply.model,
+                    reply.seconds,
+                    len(parsed),
+                    _usage_text(reply.usage),
+                )
                 return parsed[:max_items]
+
+            except LLMUnavailable as exc:
+                # Asking again cannot help: no model, no credit, or no valid key.
+                last_error = exc
+                self._report_unavailable(exc)
+                logger.error("OpenAI cannot select products: %s", exc)
+                break
 
             except (OpenAIError, json.JSONDecodeError, ValueError) as exc:
                 last_error = exc
@@ -151,7 +313,11 @@ class OpenAIProvider:
                     exc,
                 )
 
-        if last_error and any(err_token in str(last_error).lower() for err_token in ("insufficient_quota", "credit_balance_exhausted", "quota")):
+        self.last_selection_error = last_error
+        if isinstance(last_error, QuotaExhausted) or (
+            last_error
+            and any(err_token in str(last_error).lower() for err_token in ("insufficient_quota", "credit_balance_exhausted", "quota"))
+        ):
             logger.warning(
                 "OpenAI credit balance is exhausted ($0 balance on platform.openai.com). "
                 "Falling back to template descriptions so publishing to Telegram completes. Error: %s",
@@ -159,10 +325,18 @@ class OpenAIProvider:
             )
             return self._mock_selection(candidates, max_items)
 
+        if isinstance(last_error, LLMUnavailable):
+            return []
+
         logger.error(
             "OpenAI selection exhausted all %d attempts. Skipping cycle gracefully per FR-2.6. Last error: %s",
             self.max_retries + 1,
             last_error,
+        )
+        self._send_alert(
+            "selection_failed",
+            f"⚠️ GPT не смог отобрать товары (попыток: {attempts}, модели: {', '.join(self.selection_models)}): "
+            f"{str(last_error)[:400]}\n\nПока это так, автопостинг берёт первый подходящий товар без отбора GPT.",
         )
         return []
 
@@ -247,19 +421,15 @@ class OpenAIProvider:
             "Keep the suggestedName concise (under 16 characters)."
         )
 
-        client = OpenAI(api_key=self.api_key, timeout=OPENAI_TIMEOUT_SECONDS)
         for attempt in range(self.max_retries + 1):
             try:
-                response = client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-                    ],
-                    response_format={"type": "json_object"},
+                reply = self._fast_reply(
+                    system_instruction,
+                    json.dumps(payload, ensure_ascii=False),
                     temperature=0.2,
+                    json_mode=True,
                 )
-                raw_json = response.choices[0].message.content or "{}"
+                raw_json = reply.text or "{}"
                 data = json.loads(raw_json)
                 highlight = data.get("highlight")
                 confidence = float(data.get("confidence") or 1.0)
@@ -285,6 +455,10 @@ class OpenAIProvider:
                     suggested_name=str(suggested).strip()[:16] if suggested else None,
                     confidence=confidence,
                 )
+            except LLMUnavailable as exc:
+                self._report_unavailable(exc)
+                logger.warning("OpenAI cannot pick a Highlight: %s", exc)
+                break
             except Exception as exc:
                 logger.warning("OpenAI highlight selection attempt %d failed: %s", attempt + 1, exc)
 
@@ -337,7 +511,6 @@ class OpenAIProvider:
         if self._is_mock:
             return None
 
-        client = OpenAI(api_key=self.api_key, timeout=OPENAI_TIMEOUT_SECONDS)
         system_instruction = (
             "You are an expert fashion translator for a luxury clothing store.\n"
             "Translate the given fashion color / shade name into Russian in lowercase.\n"
@@ -348,19 +521,15 @@ class OpenAIProvider:
 
         for attempt in range(self.max_retries + 1):
             try:
-                response = client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": clean},
-                    ],
-                    temperature=0.0,
-                    max_tokens=30,
-                )
-                text = (response.choices[0].message.content or "").strip().strip('"\'.,;').casefold()
+                reply = self._fast_reply(system_instruction, clean, temperature=0.0, max_output_tokens=30)
+                text = reply.text.strip().strip('"\'.,;').casefold()
                 if text and re.search(r"[а-яё]", text) and not re.search(r"[a-zA-Z]", text):
                     save_color_translation(clean, text)
                     return text
+            except LLMUnavailable as exc:
+                self._report_unavailable(exc)
+                logger.warning("OpenAI cannot translate colour %r: %s", clean, exc)
+                break
             except Exception as exc:
                 logger.warning("OpenAI translate_color attempt %d failed for %r: %s", attempt + 1, clean, exc)
 
@@ -381,7 +550,6 @@ class OpenAIProvider:
         if self._is_mock:
             return None
 
-        client = OpenAI(api_key=self.api_key, timeout=OPENAI_TIMEOUT_SECONDS)
         system_instruction = (
             "You translate fashion product names from any store language into Russian.\n"
             "Output ONLY a short, natural Russian product name (1-6 words), capitalised like a sentence, "
@@ -392,20 +560,32 @@ class OpenAIProvider:
 
         for attempt in range(self.max_retries + 1):
             try:
-                response = client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": clean},
-                    ],
-                    temperature=0.2,
-                    max_tokens=40,
-                )
-                text = " ".join((response.choices[0].message.content or "").split()).strip("\"'«».,;: ")
+                reply = self._fast_reply(system_instruction, clean, temperature=0.2, max_output_tokens=40)
+                text = " ".join(reply.text.split()).strip("\"'«».,;: ")
                 if text and len(text) <= 80 and re.search(r"[А-Яа-яЁё]", text):
                     return text
                 logger.warning("OpenAI translate_title gave no Russian name for %r: %r", clean, text)
+            except LLMUnavailable as exc:
+                self._report_unavailable(exc)
+                logger.warning("OpenAI cannot translate title %r: %s", clean, exc)
+                break
             except Exception as exc:
                 logger.warning("OpenAI translate_title attempt %d failed for %r: %s", attempt + 1, clean, exc)
 
         return None
+
+
+def _unique(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    return [item for item in items if item and not (item in seen or seen.add(item))]
+
+
+def _usage_text(usage: Any) -> str:
+    if usage is None:
+        return "no usage reported"
+    details = getattr(usage, "completion_tokens_details", None)
+    reasoning = getattr(details, "reasoning_tokens", None) if details is not None else None
+    text = f"{getattr(usage, 'prompt_tokens', '?')} in, {getattr(usage, 'completion_tokens', '?')} out"
+    if reasoning:
+        text += f", {reasoning} of them reasoning"
+    return text

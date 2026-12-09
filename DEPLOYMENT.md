@@ -121,7 +121,8 @@ AGGREGATOR_MODE=playwright
 
 # OpenAI (for AI clothing curation and copywriting)
 OPENAI_API_KEY=sk-proj-your-real-key-here
-OPENAI_MODEL=gpt-4.1
+OPENAI_MODEL=gpt-6.2-sol
+OPENAI_FAST_MODEL=gpt-6-luna
 
 # Telegram Channel & Bot
 TELEGRAM_BOT_TOKEN=123456789:ABCDefGhIjKlMnOpQrStUvWxYz
@@ -209,6 +210,29 @@ docker compose exec app python main.py --run-once --live
 # Run a single cycle in safe dry-run mode (no live publishing)
 docker compose exec app python main.py --run-once --dry-run
 ```
+
+### OpenAI models (moving off gpt-4.1)
+OpenAI shuts gpt-4.1 and gpt-4o down on **January 14, 2027**. The bot uses two models:
+
+| `.env` | Default | Job |
+| :--- | :--- | :--- |
+| `OPENAI_MODEL` | `gpt-6.2-sol` | Picks the products to post |
+| `OPENAI_FAST_MODEL` | `gpt-6-luna` | Translates names and colours while the admin waits in the bot, sorts stories into Highlights |
+
+Newer models reject the old request settings (temperature, `max_tokens`); the bot adapts its
+requests to each model by itself. If a model stops answering, the bot switches to the other
+one (then to `gpt-6-luna`) and tells the admins in Telegram.
+
+To move a server over:
+```bash
+# 1. Compare the models on the products in the database. Nothing is published.
+docker compose exec app python main.py --compare-models
+# 2. In .env set OPENAI_MODEL=gpt-6.2-sol and OPENAI_FAST_MODEL=gpt-6-luna, then:
+docker compose up -d --force-recreate app
+docker compose logs app | grep "OpenAI models"
+```
+Before January 14 the way back is `OPENAI_MODEL=gpt-4.1` and `OPENAI_FAST_MODEL=gpt-4.1` in `.env`
+and the same `up -d --force-recreate app`.
 
 ### Hot-Reloading Prompt or Configuration
 The project is designed with hot-reload architecture:
@@ -306,3 +330,15 @@ docker compose logs --tail 200 app
 - `409 Conflict`: a second copy of the bot polls with the same token (another server or
   a laptop). Stop the other copy.
 - `401 Unauthorized`: the bot token in `.env` is wrong or was revoked in @BotFather.
+
+### 5. Product names stay in the store's language, or posts go out unpicked
+GPT is not working. The admins get a Telegram message saying why (unless `alert.channel` is
+`none`); the log says the same:
+```bash
+docker compose logs --tail 300 app | grep -i openai
+```
+- `закончились деньги` / `insufficient_quota`: top up the balance at platform.openai.com
+  (Settings → Billing).
+- `OPENAI_API_KEY`: the key in `.env` was revoked or mistyped.
+- `больше не отвечает моделью` / `model_not_found`: OpenAI shut the model down. Set
+  `OPENAI_MODEL` / `OPENAI_FAST_MODEL` in `.env` to current models and recreate the app container.

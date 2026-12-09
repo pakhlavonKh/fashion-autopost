@@ -1170,6 +1170,14 @@ class SqlAlchemyProductRepository:
             )
             return list(session.scalars(stmt).all())
 
+    def get_recent_products(self, limit: int = 30, statuses: list[str] | None = None) -> list[ProductRecord]:
+        """Newest product rows first, optionally only those in the given statuses."""
+        with self._get_session() as session:
+            stmt = select(ProductRecord).order_by(ProductRecord.created_at.desc(), ProductRecord.id.desc())
+            if statuses:
+                stmt = stmt.where(ProductRecord.status.in_(statuses))
+            return list(session.scalars(stmt.limit(limit)).all())
+
 
 def _as_utc(value: datetime | None) -> datetime | None:
     if value is None:

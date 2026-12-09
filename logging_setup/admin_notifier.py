@@ -37,6 +37,10 @@ class AdminNotifier(Protocol):
         """Tell the admin a product was skipped because the channel already carried it."""
         ...
 
+    def notify_text(self, text: str) -> None:
+        """Send a ready-made plain-text notice (GPT outages, for example)."""
+        ...
+
 
 class ConsoleAdminNotifier:
     """Logs critical alerts directly to console/logger."""
@@ -74,6 +78,9 @@ class ConsoleAdminNotifier:
             product_url or "no product URL",
         )
 
+    def notify_text(self, text: str) -> None:
+        logger.critical("🚨 [ADMIN ALERT] %s", text)
+
 
 class TelegramAdminNotifier:
     """Sends critical alert messages to designated or dynamically discovered Telegram admin chat IDs."""
@@ -84,11 +91,15 @@ class TelegramAdminNotifier:
         admin_chat_id: str | None = None,
         repo: Any | None = None,
         timeout_seconds: float = 10.0,
+        fallback_chat_ids: list[str] | None = None,
     ) -> None:
         self.bot_token = bot_token
         self.admin_chat_id = admin_chat_id
         self.repo = repo
         self.timeout_seconds = timeout_seconds
+        # Used only when no admin chat is registered or configured, e.g. the private
+        # chats of the admins who send links to the bot.
+        self.fallback_chat_ids = [str(c) for c in (fallback_chat_ids or []) if str(c).strip()]
 
     def notify_critical(self, stage: str, message: str, external_id: str | None = None) -> None:
         if not self.bot_token or "mock" in self.bot_token.lower():
@@ -237,6 +248,34 @@ class TelegramAdminNotifier:
         except Exception as exc:
             logger.error("Failed to send the Telegram skipped-duplicate notice: %s", exc)
 
+    def notify_text(self, text: str) -> None:
+        """Plain text, so an error detail with < or & cannot break Telegram's HTML parsing."""
+        target_chats = self._admin_chats()
+        if not target_chats:
+            logger.warning("No Telegram admin chat to send this notice to: %s", text[:200])
+            return
+
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        try:
+            with httpx.Client(timeout=self.timeout_seconds) as client:
+                for chat_id in target_chats:
+                    try:
+                        response = client.post(
+                            url,
+                            json={"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True},
+                        )
+                        if response.status_code != 200:
+                            logger.error(
+                                "Telegram refused the admin notice for chat %s: HTTP %s %s",
+                                chat_id,
+                                response.status_code,
+                                response.text[:200],
+                            )
+                    except Exception as chat_exc:
+                        logger.error("Failed to send the admin notice to %s: %s", chat_id, chat_exc)
+        except Exception as exc:
+            logger.error("Failed to send the Telegram admin notice: %s", exc)
+
     def _admin_chats(self) -> list[str]:
         """Chats that receive admin notices, empty when there is nowhere to send."""
         if not self.bot_token or "mock" in self.bot_token.lower():
@@ -252,6 +291,8 @@ class TelegramAdminNotifier:
 
         if not chats and self.admin_chat_id and "mock" not in self.admin_chat_id.lower():
             chats = [self.admin_chat_id]
+        if not chats:
+            chats = list(self.fallback_chat_ids)
         return chats
 
 
@@ -295,3 +336,10 @@ class CompositeAdminNotifier:
                 except Exception as exc:
                     logger.warning("Notifier %s failed skipped notice: %s", type(notifier).__name__, exc)
 
+    def notify_text(self, text: str) -> None:
+        for notifier in self.notifiers:
+            if hasattr(notifier, "notify_text"):
+                try:
+                    notifier.notify_text(text)
+                except Exception as exc:
+                    logger.warning("Notifier %s failed to send a notice: %s", type(notifier).__name__, exc)
