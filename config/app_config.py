@@ -175,9 +175,19 @@ class ScraperSettings(BaseModel):
 
 
 class OpenAISettings(BaseModel):
-    """Settings for OpenAI LLM provider."""
+    """Settings for OpenAI LLM provider.
+
+    `model` picks the products (OPENAI_MODEL); `fast_model` translates titles and
+    colours while an admin waits (OPENAI_FAST_MODEL). gpt-4.1, the old default,
+    is shut down by OpenAI on 2027-01-14. Keep these defaults equal to
+    llm.openai_chat.DEFAULT_MODEL / DEFAULT_FAST_MODEL.
+    """
     api_key: str = Field(default="mock-openai-key")
-    model: str = "gpt-4.1"
+    model: str = "gpt-6.2-sol"
+    fast_model: str = "gpt-6-luna"
+    # How hard the selection model thinks: low, medium, high (models without it ignore it).
+    reasoning_effort: str = "low"
+    # Models that take only the default temperature ignore this.
     temperature: float = 0.7
     max_retries: int = 2
 
@@ -371,8 +381,14 @@ class AppConfig(BaseModel):
         openai_data = yaml_data.get("openai", {})
         if os.getenv("OPENAI_API_KEY"):
             openai_data["api_key"] = os.environ["OPENAI_API_KEY"]
-        if os.getenv("OPENAI_MODEL"):
-            openai_data["model"] = os.environ["OPENAI_MODEL"]
+        for env_name, key in (
+            ("OPENAI_MODEL", "model"),
+            ("OPENAI_FAST_MODEL", "fast_model"),
+            ("OPENAI_REASONING_EFFORT", "reasoning_effort"),
+        ):
+            value = (os.getenv(env_name) or "").strip()
+            if value:
+                openai_data[key] = value
         yaml_data["openai"] = openai_data
 
         scraper_data = yaml_data.get("scraper", {})

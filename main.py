@@ -88,6 +88,27 @@ def start_admin_intake(config: AppConfig, runner: PipelineRunner, scheduler):
     return bot
 
 
+def build_gpt_alert(config: AppConfig, repo):
+    """Where a GPT outage is reported: the log, and the admins in Telegram.
+
+    It goes to Telegram unless alert.channel is "none", even on the default
+    "console": without GPT the channel gets products nobody chose, under titles in
+    the store's language, so the admins must hear of it at once.
+    """
+    notifiers: list = [ConsoleAdminNotifier()]
+    token = config.telegram.bot_token or ""
+    if config.alert.channel != "none" and token and "mock" not in token.lower():
+        notifiers.append(
+            TelegramAdminNotifier(
+                bot_token=token,
+                admin_chat_id=config.alert.telegram_chat_id or config.telegram.admin_chat_id,
+                repo=repo,
+                fallback_chat_ids=[str(user_id) for user_id in config.telegram.admin_user_ids],
+            )
+        )
+    return CompositeAdminNotifier(notifiers).notify_text
+
+
 def build_pipeline_runner(config: AppConfig) -> PipelineRunner:
     """Wire concrete implementations to abstract protocols based on config."""
     # 1. Storage / Repository
@@ -127,8 +148,11 @@ def build_pipeline_runner(config: AppConfig) -> PipelineRunner:
     llm = OpenAIProvider(
         api_key=config.openai.api_key,
         model=config.openai.model,
+        fast_model=config.openai.fast_model,
+        reasoning_effort=config.openai.reasoning_effort,
         temperature=config.openai.temperature,
         max_retries=config.openai.max_retries,
+        alert=build_gpt_alert(config, repo),
     )
 
     # 4. FX Converter (SRS §10.3)
@@ -312,6 +336,18 @@ def main() -> None:
         help="Show what the bot reads from one product link (colours, sizes, photos) and exit",
     )
 
+    parser.add_argument(
+        "--compare-models",
+        dest="compare_models",
+        nargs="*",
+        metavar="MODEL",
+        default=None,
+        help=(
+            "Run the same products through OpenAI models (default: gpt-4.1 and the configured ones) "
+            "and print their picks and Russian titles side by side; nothing is published"
+        ),
+    )
+
     args = parser.parse_args()
 
     if args.inspect_url:
@@ -349,9 +385,30 @@ def main() -> None:
     logger.info("Dry-run mode: %s", config.dry_run)
     logger.info("Target currency: %s, Markup: %s", config.target_currency, config.markup)
     logger.info("Publishing schedule: %s in %s", config.schedule.times, config.schedule.timezone)
+    logger.info(
+        "OpenAI models: %s picks products, %s translates titles and colours",
+        config.openai.model,
+        config.openai.fast_model,
+    )
+
+    if args.compare_models is not None:
+        from llm.compare import compare_from_config
+
+        print(compare_from_config(config, args.compare_models))
+        sys.exit(0)
 
     if args.check_config:
         print("Configuration validation successful!")
+        from llm.openai_chat import DEFAULT_FAST_MODEL, DEFAULT_MODEL, retirement_date
+
+        print(f"OpenAI models: {config.openai.model} (picks products), {config.openai.fast_model} (translations)")
+        for name in dict.fromkeys([config.openai.model, config.openai.fast_model]):
+            shutdown = retirement_date(name)
+            if shutdown:
+                print(
+                    f"WARNING: OpenAI shuts {name} down on {shutdown}. "
+                    f"Set OPENAI_MODEL={DEFAULT_MODEL} and OPENAI_FAST_MODEL={DEFAULT_FAST_MODEL} in .env."
+                )
         if not config.dry_run:
             missing = config.validate_live_credentials()
             if missing:

@@ -92,7 +92,8 @@ To transition from dry-run simulation to live publishing:
 
    # OpenAI
    OPENAI_API_KEY=sk-...
-   OPENAI_MODEL=gpt-4.1
+   OPENAI_MODEL=gpt-6.2-sol       # picks the products
+   OPENAI_FAST_MODEL=gpt-6-luna   # translates names and colours
 
    # Telegram Bot API
    TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
